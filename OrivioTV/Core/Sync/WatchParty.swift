@@ -257,6 +257,9 @@ final class WatchPartyService: ObservableObject {
     private var localSeq: Int64 = 0
     private var applyingRemote = false
     private var joinedAt = Date.distantPast
+    /// The live channel (see `PartyRealtimeChannel`). The RPC poll stays as
+    /// the fallback and for membership.
+    private var realtime: PartyRealtimeChannel?
 
     private init() {}
 
@@ -331,6 +334,13 @@ final class WatchPartyService: ObservableObject {
             localSeq = snapshot.party?.playback?.seq ?? 0
             lastApplied = snapshot.party?.playback
             startSession()
+            // Joined from a different title: nothing can sync until this
+            // device plays the party's one, so say so instead of sitting
+            // silently out of step.
+            if let p = party, let playing = player?.watchPartyMedia.key, playing != p.media.key {
+                pendingMedia = p.media
+                notice = "The party is watching \(p.media.title)."
+            }
             if let pb = snapshot.party?.playback, let p = party,
                pb.memberId != p.memberId, pb.mediaKey == nil || pb.mediaKey == p.media.key {
                 follow(pb)
@@ -393,6 +403,11 @@ final class WatchPartyService: ObservableObject {
                                mediaKey: p.media.key,
                                waiting: false)
         lastApplied = pb
+        // Live first — this is what Nuvio devices act on. The RPC below only
+        // persists it (late joiners and the heartbeat read that copy).
+        if let payload = try? jsonObject(pb) as? [String: Any] {
+            realtime?.send("state", payload)
+        }
         publishTask?.cancel()
         publishTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -433,6 +448,9 @@ final class WatchPartyService: ObservableObject {
                                waiting: false)
         lastApplied = pb
         party?.media = media
+        if let m = try? jsonObject(media), let b = try? jsonObject(pb) {
+            realtime?.send("media", ["media": m, "playback": b])
+        }
         Task { [weak self] in
             guard let self, self.party?.id == p.id else { return }
             do {
@@ -470,13 +488,149 @@ final class WatchPartyService: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.poll()
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                // With the live channel up, playback arrives on it and the
+                // poll is only membership upkeep (Nuvio's own heartbeat is two
+                // minutes). Polling every 3 s regardless risked `rate_limited`.
+                let live = self.realtime?.isSubscribed == true
+                try? await Task.sleep(nanoseconds: live ? 30_000_000_000 : 3_000_000_000)
             }
         }
         syncClock()
+        openRealtime()
+    }
+
+    private func openRealtime() {
+        realtime?.close()
+        realtime = nil
+        guard let p = party else { return }
+        let channel = PartyRealtimeChannel(partyID: p.id, memberID: p.memberId) { [weak self] in
+            await self?.realtimeToken()
+        }
+        channel?.onConnected = { [weak self] up in self?.realtimeConnected(up) }
+        channel?.onBroadcast = { [weak self] event, payload in self?.realtimeMessage(event, payload) }
+        realtime = channel
+        channel?.open()
+    }
+
+    /// The access token for the channel, refreshed first when it is about to
+    /// expire (the channel is joined with it and closed when it lapses).
+    private func realtimeToken() async -> String? {
+        guard let token = account.session?.accessToken else { return nil }
+        if Self.jwtExpiresSoon(token) { _ = await account.refresh() }
+        return account.session?.accessToken
+    }
+
+    private static func jwtExpiresSoon(_ jwt: String) -> Bool {
+        let parts = jwt.split(separator: ".")
+        guard parts.count >= 2 else { return false }
+        var b64 = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let data = Data(base64Encoded: b64),
+              let claims = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let exp = (claims["exp"] as? NSNumber)?.doubleValue else { return false }
+        return exp - Date().timeIntervalSince1970 < 60
+    }
+
+    private func presencePayload() -> [String: Any] {
+        guard let p = party else { return [:] }
+        var payload: [String: Any] = ["member_id": p.memberId]
+        if let key = player?.watchPartyMedia.key {
+            payload["status"] = key == p.media.key ? "ready" : "browsing"
+            payload["media_key"] = key
+        } else {
+            payload["status"] = "browsing"
+        }
+        return payload
+    }
+
+    /// Joined (or re-joined): announce ourselves, offer our latest state to
+    /// anyone who missed it, and ask for theirs — what Nuvio does on connect.
+    private func realtimeConnected(_ up: Bool) {
+        guard up, let p = party, let channel = realtime else { return }
+        connected = true
+        let presence = presencePayload()
+        channel.track(presence)
+        channel.send("status", presence)
+        if let current = lastApplied, let payload = try? jsonObject(current) as? [String: Any] {
+            channel.send("state", payload)
+        }
+        channel.send("state_request", ["member_id": p.memberId])
+    }
+
+    private func realtimeMessage(_ event: String, _ payload: [String: Any]) {
+        guard let p = party else { return }
+        switch event {
+        case "state":
+            if let pb = decodeDict(PartyPlayback.self, payload) { acceptRemote(pb) }
+        case "state_request":
+            if payload["member_id"] as? String == p.memberId { return }
+            realtime?.send("status", presencePayload())
+            if let current = lastApplied, let body = try? jsonObject(current) as? [String: Any] {
+                realtime?.send("state", body)
+            }
+        case "control":
+            if let hostOnly = payload["host_only"] as? Bool { party?.hostOnly = hostOnly }
+        case "member_joined":
+            Task { await self.poll() }
+        case "member_left":
+            let id = payload["member_id"] as? String
+            if id == p.memberId {
+                if payload["reason"] as? String == "removed" {
+                    finish("You are no longer in the party.")
+                } else {
+                    Task { await self.poll() }
+                }
+                return
+            }
+            if let id { party?.members.removeAll { $0.id == id } }
+            if let host = payload["host_member_id"] as? String { party?.hostMemberId = host }
+        case "ended":
+            if payload["reason"] as? String == "disabled" { available = false }
+            finish("The party ended.")
+        case "media":
+            guard let mediaDict = payload["media"] as? [String: Any],
+                  let media = decodeDict(PartyMedia.self, mediaDict) else { return }
+            let pb = (payload["playback"] as? [String: Any]).flatMap { decodeDict(PartyPlayback.self, $0) }
+            if media.key == p.media.key {
+                if let pb { acceptRemote(pb) }
+                return
+            }
+            party?.media = media
+            if media.key != player?.watchPartyMedia.key {
+                pendingMedia = media
+                notice = "The host is watching \(media.title)."
+            } else {
+                pendingMedia = nil
+            }
+            if let pb, pb.mediaKey == nil || pb.mediaKey == media.key {
+                lastApplied = pb
+                if pb.memberId != p.memberId, media.key == player?.watchPartyMedia.key { follow(pb) }
+            }
+        default:
+            break
+        }
+    }
+
+    /// A playback state from the channel: the same acceptance rules as a
+    /// polled one (newer only, this title only, the host only when locked).
+    private func acceptRemote(_ pb: PartyPlayback) {
+        guard let p = party else { return }
+        if let key = pb.mediaKey, key != p.media.key { return }
+        if p.hostOnly, pb.memberId != p.hostMemberId { return }
+        if let current = lastApplied, !Self.isNewer(pb, than: current) { return }
+        lastApplied = pb
+        if pb.memberId == p.memberId { return }
+        follow(pb)
+    }
+
+    private func decodeDict<T: Decodable>(_ type: T.Type, _ dict: [String: Any]) -> T? {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
     }
 
     private func stopSession() {
+        realtime?.close()
+        realtime = nil
         pollTask?.cancel()
         pollTask = nil
         publishTask?.cancel()
@@ -738,6 +892,342 @@ private enum PartyServiceError: Error {
         case "unavailable": return "Watch Party is unavailable right now."
         case "invalid_code": return "That code isn't valid."
         default: return "Couldn't reach the party — check your connection."
+        }
+    }
+}
+
+// MARK: - Lenient decoding
+
+// The server stores what each client sent, and not every client sends every
+// field (Nuvio's own clients default `rate`, `waiting`, `title`, `host_only`,
+// `max_members` and `members` when absent). With strict synthesized decoding
+// ONE missing field failed the whole snapshot — the heartbeat then read as a
+// network error and the party sat on "Reconnecting…" with nothing applied.
+
+extension PartyPlayback {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(seq: try c.decodeIfPresent(Int64.self, forKey: .seq) ?? 0,
+                  memberId: try c.decodeIfPresent(String.self, forKey: .memberId),
+                  paused: try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false,
+                  positionMs: try c.decodeIfPresent(Int64.self, forKey: .positionMs) ?? 0,
+                  rate: try c.decodeIfPresent(Float.self, forKey: .rate) ?? 1,
+                  at: try c.decodeIfPresent(Int64.self, forKey: .at) ?? 0,
+                  mediaKey: try c.decodeIfPresent(String.self, forKey: .mediaKey),
+                  waiting: try c.decodeIfPresent(Bool.self, forKey: .waiting) ?? false)
+    }
+}
+
+extension PartyMedia {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let metaType = try c.decodeIfPresent(String.self, forKey: .metaType)
+            ?? c.decodeIfPresent(String.self, forKey: .type) ?? "movie"
+        self.init(type: try c.decodeIfPresent(String.self, forKey: .type) ?? metaType,
+                  metaId: try c.decode(String.self, forKey: .metaId),
+                  metaType: metaType,
+                  videoId: try c.decodeIfPresent(String.self, forKey: .videoId),
+                  season: try c.decodeIfPresent(Int.self, forKey: .season),
+                  episode: try c.decodeIfPresent(Int.self, forKey: .episode),
+                  title: try c.decodeIfPresent(String.self, forKey: .title) ?? "",
+                  episodeTitle: try c.decodeIfPresent(String.self, forKey: .episodeTitle),
+                  description: try c.decodeIfPresent(String.self, forKey: .description),
+                  poster: try c.decodeIfPresent(String.self, forKey: .poster),
+                  background: try c.decodeIfPresent(String.self, forKey: .background),
+                  logo: try c.decodeIfPresent(String.self, forKey: .logo),
+                  source: try? c.decodeIfPresent(PartySource.self, forKey: .source))
+    }
+}
+
+extension PartyInfo {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(id: try c.decode(String.self, forKey: .id),
+                  code: try c.decodeIfPresent(String.self, forKey: .code) ?? "",
+                  hostMemberId: try c.decodeIfPresent(String.self, forKey: .hostMemberId),
+                  hostOnly: try c.decodeIfPresent(Bool.self, forKey: .hostOnly) ?? false,
+                  media: try c.decode(PartyMedia.self, forKey: .media),
+                  playback: try? c.decodeIfPresent(PartyPlayback.self, forKey: .playback),
+                  maxMembers: try c.decodeIfPresent(Int.self, forKey: .maxMembers) ?? 3)
+    }
+}
+
+extension PartySnapshot {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(party: try c.decodeIfPresent(PartyInfo.self, forKey: .party),
+                  members: (try? c.decodeIfPresent([PartyMember].self, forKey: .members)) ?? [],
+                  memberId: try c.decodeIfPresent(String.self, forKey: .memberId),
+                  serverTimeMs: try c.decodeIfPresent(Int64.self, forKey: .serverTimeMs),
+                  error: try c.decodeIfPresent(String.self, forKey: .error),
+                  ok: try c.decodeIfPresent(Bool.self, forKey: .ok))
+    }
+}
+
+extension PartyPreview {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(media: try? c.decodeIfPresent(PartyMedia.self, forKey: .media),
+                  host: try? c.decodeIfPresent(PartyMember.self, forKey: .host),
+                  members: try c.decodeIfPresent(Int.self, forKey: .members) ?? 0,
+                  maxMembers: try c.decodeIfPresent(Int.self, forKey: .maxMembers) ?? 0,
+                  error: try c.decodeIfPresent(String.self, forKey: .error))
+    }
+}
+
+// MARK: - Realtime channel
+
+/// The party's live channel: Supabase Realtime (Phoenix protocol v1), private
+/// topic `watch-party:<party id>`, broadcast + presence — what Nuvio's apps
+/// talk over.
+///
+/// WHY THIS EXISTS. Nuvio's clients send every pause, play, seek and speed
+/// change as a `state` BROADCAST on this channel, persist it through
+/// `watch_party_update` 1.5 s later, and only re-read the persisted state on a
+/// two-minute heartbeat. Orivio used to poll the RPCs alone, so its own pauses
+/// and seeks reached a Nuvio device up to two minutes late (they only ever
+/// arrived through that heartbeat), and theirs reached Orivio only after the
+/// persist + the next poll. "Nuvio watch party isn't working."
+///
+/// Endpoint facts (from Nuvio's published clients — no code taken): the
+/// socket is `<backend>/realtime/v1/websocket?nuvio_realtime=1&apikey=<anon>
+/// &vsn=1.0.0`, joined with the user's access token, a 15 s heartbeat, and a
+/// 3 s reconnect.
+@MainActor
+final class PartyRealtimeChannel {
+    var onBroadcast: ((String, [String: Any]) -> Void)?
+    var onConnected: ((Bool) -> Void)?
+    private(set) var isSubscribed = false
+
+    private let topic: String
+    private let presenceKey: String
+    private let url: URL
+    private let accessToken: () async -> String?
+    private let session = URLSession(configuration: .default)
+    private var task: URLSessionWebSocketTask?
+    private var ref = 0
+    private var joinRef: String?
+    private var pendingHeartbeat: String?
+    private var lastToken: String?
+    private var heartbeatTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var rejoinTask: Task<Void, Never>?
+    private var closed = false
+
+    init?(partyID: String, memberID: String, accessToken: @escaping () async -> String?) {
+        var base = Secrets.supabaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        if base.hasPrefix("https://") { base = "wss://" + String(base.dropFirst("https://".count)) }
+        else if base.hasPrefix("http://") { base = "ws://" + String(base.dropFirst("http://".count)) }
+        else { return nil }
+        guard var comps = URLComponents(string: base + "/realtime/v1/websocket") else { return nil }
+        comps.queryItems = [URLQueryItem(name: "nuvio_realtime", value: "1"),
+                            URLQueryItem(name: "apikey", value: Secrets.supabaseAnonKey),
+                            URLQueryItem(name: "vsn", value: "1.0.0")]
+        guard let url = comps.url else { return nil }
+        self.url = url
+        self.topic = "realtime:watch-party:\(partyID)"
+        self.presenceKey = memberID
+        self.accessToken = accessToken
+    }
+
+    func open() {
+        closed = false
+        connect()
+    }
+
+    func close() {
+        closed = true
+        reconnectTask?.cancel(); reconnectTask = nil
+        rejoinTask?.cancel(); rejoinTask = nil
+        heartbeatTask?.cancel(); heartbeatTask = nil
+        if isSubscribed { push(["topic": topic, "event": "phx_leave", "payload": [String: Any](), "ref": nextRef(), "join_ref": joinRef ?? NSNull()]) }
+        isSubscribed = false
+        task?.cancel(with: .normalClosure, reason: nil)
+        task = nil
+    }
+
+    /// A broadcast to everyone else on the channel (we never hear our own).
+    func send(_ event: String, _ payload: [String: Any]) {
+        guard isSubscribed else { return }
+        push(["topic": topic, "event": "broadcast",
+              "payload": ["type": "broadcast", "event": event, "payload": payload],
+              "ref": nextRef(), "join_ref": joinRef ?? NSNull()])
+    }
+
+    /// Our presence on the channel (Nuvio uses it to see who is online).
+    func track(_ state: [String: Any]) {
+        guard isSubscribed else { return }
+        push(["topic": topic, "event": "presence",
+              "payload": ["type": "presence", "event": "track", "payload": state],
+              "ref": nextRef(), "join_ref": joinRef ?? NSNull()])
+    }
+
+    // MARK: Socket
+
+    private func nextRef() -> String {
+        ref += 1
+        return String(ref)
+    }
+
+    private func connect() {
+        guard !closed, task == nil else { return }
+        let t = session.webSocketTask(with: url)
+        task = t
+        t.resume()
+        receive(t)
+        startHeartbeat()
+        Task { await self.join() }
+    }
+
+    private func receive(_ t: URLSessionWebSocketTask) {
+        t.receive { [weak self] result in
+            Task { @MainActor in
+                guard let self, self.task === t else { return }
+                switch result {
+                case .success(let message):
+                    switch message {
+                    case .string(let text): self.handle(text)
+                    case .data(let data): self.handle(String(decoding: data, as: UTF8.self))
+                    @unknown default: break
+                    }
+                    self.receive(t)
+                case .failure:
+                    self.dropConnection()
+                }
+            }
+        }
+    }
+
+    private func push(_ message: [String: Any]) {
+        guard let t = task,
+              let data = try? JSONSerialization.data(withJSONObject: message),
+              let text = String(data: data, encoding: .utf8) else { return }
+        t.send(.string(text)) { [weak self] error in
+            guard error != nil else { return }
+            Task { @MainActor in
+                guard let self, self.task === t else { return }
+                self.dropConnection()
+            }
+        }
+    }
+
+    private func join() async {
+        guard let t = task, !closed else { return }
+        let token = await accessToken()
+        guard task === t, !closed else { return }
+        let r = nextRef()
+        joinRef = r
+        lastToken = token
+        var payload: [String: Any] = [
+            "config": [
+                "broadcast": ["ack": false, "self": false],
+                "presence": ["key": presenceKey, "enabled": true],
+                "postgres_changes": [Any](),
+                "private": true,
+            ] as [String: Any],
+        ]
+        if let token { payload["access_token"] = token }
+        push(["topic": topic, "event": "phx_join", "payload": payload, "ref": r, "join_ref": r])
+    }
+
+    private func handle(_ text: String) {
+        guard let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return }
+        let messageTopic = obj["topic"] as? String
+        let event = obj["event"] as? String ?? ""
+        let payload = obj["payload"] as? [String: Any] ?? [:]
+        let messageRef = obj["ref"] as? String
+        if messageTopic == "phoenix" {
+            if let messageRef, messageRef == pendingHeartbeat { pendingHeartbeat = nil }
+            return
+        }
+        guard messageTopic == topic else { return }
+        switch event {
+        case "phx_reply":
+            guard let messageRef, messageRef == joinRef else { return }
+            if payload["status"] as? String == "ok" {
+                setSubscribed(true)
+            } else {
+                NSLog("[WatchParty] realtime join refused: %@", String(describing: payload["response"] ?? payload))
+                setSubscribed(false)
+                scheduleRejoin()
+            }
+        case "system":
+            if payload["status"] as? String == "ok", joinRef != nil, !isSubscribed { setSubscribed(true) }
+        case "phx_close", "phx_error":
+            if let jr = obj["join_ref"] as? String, let mine = joinRef, jr != mine { return }
+            setSubscribed(false)
+            scheduleRejoin()
+        case "broadcast":
+            let name = payload["event"] as? String ?? ""
+            let body = payload["payload"] as? [String: Any] ?? [:]
+            onBroadcast?(name, body)
+        default:
+            break   // presence_state / presence_diff: not used here
+        }
+    }
+
+    private func setSubscribed(_ value: Bool) {
+        guard value != isSubscribed else { return }
+        isSubscribed = value
+        onConnected?(value)
+    }
+
+    private func startHeartbeat() {
+        heartbeatTask?.cancel()
+        pendingHeartbeat = nil
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                await self.heartbeat()
+            }
+        }
+    }
+
+    private func heartbeat() async {
+        guard task != nil else { return }
+        // The previous heartbeat was never answered: the socket is dead.
+        if pendingHeartbeat != nil {
+            dropConnection()
+            return
+        }
+        let r = nextRef()
+        pendingHeartbeat = r
+        push(["topic": "phoenix", "event": "heartbeat", "payload": [String: Any](), "ref": r])
+        // A refreshed access token has to reach the channel, or the server
+        // closes it when the old one expires.
+        if isSubscribed, let token = await accessToken(), token != lastToken {
+            lastToken = token
+            push(["topic": topic, "event": "access_token", "payload": ["access_token": token],
+                  "ref": nextRef(), "join_ref": joinRef ?? NSNull()])
+        }
+    }
+
+    private func dropConnection() {
+        heartbeatTask?.cancel(); heartbeatTask = nil
+        rejoinTask?.cancel(); rejoinTask = nil
+        task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+        pendingHeartbeat = nil
+        setSubscribed(false)
+        guard !closed, reconnectTask == nil else { return }
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.reconnectTask = nil
+            self.connect()
+        }
+    }
+
+    private func scheduleRejoin() {
+        guard !closed, rejoinTask == nil else { return }
+        rejoinTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.rejoinTask = nil
+            guard !self.closed, !self.isSubscribed, self.task != nil else { return }
+            await self.join()
         }
     }
 }
