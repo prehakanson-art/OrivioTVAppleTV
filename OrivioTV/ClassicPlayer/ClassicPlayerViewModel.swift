@@ -1898,11 +1898,26 @@ final class ClassicPlayerViewModel: ObservableObject {
             // other), so its share of "why does this take ten seconds" needs to
             // be on the record.
             let preflightDone = AppProbe.begin("load", "DV-first preflight \(url.host ?? "?")")
-            let probe = await ClassicStreamProbe.inspect(
+            let probeStarted = Date()
+            var probe = await ClassicStreamProbe.inspect(
                 url: url.absoluteString,
                 needsStyledASS: false, needsHDR10Plus: false,
                 needsDolbyVision: true, timeoutSeconds: audioOnly ? 3 : 5
             )
+            // An open that fails in milliseconds learned nothing about the
+            // file — it never reached it. Seen on the device right after a
+            // relaunch: `DV-first preflight 127.0.0.1 — 3ms · no DV profile`,
+            // the cache proxy not yet answering, and a Profile 8 film played
+            // the whole session on FFmpeg without Dolby Vision. One retry.
+            if probe.durationSeconds == 0, !probe.hasHEVC, !probe.hasAVC,
+               Date().timeIntervalSince(probeStarted) < 1, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                probe = await ClassicStreamProbe.inspect(
+                    url: url.absoluteString,
+                    needsStyledASS: false, needsHDR10Plus: false,
+                    needsDolbyVision: true, timeoutSeconds: audioOnly ? 3 : 5
+                )
+            }
             preflightDone(probe.dvProfile.map { "DV profile \($0)" } ?? "no DV profile")
             guard let self, !Task.isCancelled, !self.isExiting,
                   // A newer load (source switch, episode change) superseded this
@@ -2107,7 +2122,13 @@ final class ClassicPlayerViewModel: ObservableObject {
                 self.buffered = ahead
                 if abs(self.clock.buffered - ahead) >= 1.0 { self.clock.buffered = ahead }
                 self.publishBufferHealth()
-                self.isPlaying = engine.isPlaying
+                // Guarded like `isBuffering` below. @Published fires on EVERY
+                // write, equal or not, and this tick runs every 0.5s for the
+                // whole film: the unguarded write re-ran the entire
+                // ClassicPlayerScreen body (it owns the VM as @StateObject)
+                // twice a second on every DV / direct-engine session.
+                let enginePlaying = engine.isPlaying
+                if self.isPlaying != enginePlaying { self.isPlaying = enginePlaying }
                 self.refreshPictureInPictureSource()
                 // BUFFERING IS ABOUT PROGRESS, NOT ABOUT TICKS.
                 //

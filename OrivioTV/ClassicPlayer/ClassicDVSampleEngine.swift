@@ -559,6 +559,15 @@ final class ClassicDVSampleEngine {
     private var dlTicks = 0
     private var dlRepeats = 0
     private var dlSkips = 0
+    /// Refresh-time bookkeeping for the census (main only): the last target
+    /// refresh and the clock projected to it, refreshes whose callback the
+    /// main thread never ran, the latest a callback ran after its refresh,
+    /// and the biggest step the media clock took against the host clock.
+    private var dlLastTarget: Double = 0
+    private var dlLastMedia: Double = 0
+    private var dlMissedCallbacks = 0
+    private var dlWorstLateMs = 0
+    private var dlWorstClockStepMs = 0.0
     /// Repeats+skips from the last completed vsync window — the servo's
     /// evidence gate (never steer a healthy presentation).
     private var dlLastWindowDamage = 0
@@ -598,9 +607,25 @@ final class ClassicDVSampleEngine {
             dlWindowStartWall = -1
             return
         }
+        // MEASURE AT THE REFRESH, NOT AT THE CALLBACK.
+        //
+        // The layer picks the frame for the NEXT refresh (`targetTimestamp`)
+        // from the timebase at that instant. Reading the clock "now" — whenever
+        // the main run loop got round to this callback — folded main-thread
+        // latency into every sample: a callback 9ms late on a phase 8.6ms from
+        // the edge read as a skip then a repeat that never reached the glass,
+        // and two callbacks swallowed by a busy main thread read as two skips
+        // (device census `238/2r/4s`: 238 callbacks in a 240-refresh window).
+        // Projecting the clock to the target refresh makes the census count
+        // what the layer actually shows, and the phase what it actually sees.
+        let nowHost = CACurrentMediaTime()
+        let rateNow = Double(synchronizer.rate)
         let media = CMTimeGetSeconds(synchronizer.currentTime())
+            + (link.targetTimestamp - nowHost) * rateNow
         let frameDur = gridFrameDuration
         guard frameDur > 0 else { return }
+        let lateMs = Int(((nowHost - link.timestamp) * 1000).rounded())
+        if lateMs > dlWorstLateMs { dlWorstLateMs = lateMs }
         let phase = media.truncatingRemainder(dividingBy: frameDur)
         phaseSamples.append(phase)
         if phaseSamples.count >= 48 {   // ~2s of refreshes
@@ -625,7 +650,16 @@ final class ClassicDVSampleEngine {
             // renderer was already presenting flawlessly. With decode-ahead
             // the layer flips finished frames and boundary phase rarely
             // matters, so require measured repeats/skips first.
-            if dlLastWindowDamage >= 3, edge < 0.008,
+            //
+            // Gate is 2 damaged refreshes with the phase inside 12ms of the
+            // edge. It was 3 and 8ms, and the device sat at edge=8.6ms with
+            // repeat/skip windows (`238/2r/4s`, `240/1r/1s`) for minutes, never
+            // steered: the clock follows the AUDIO device, and a Bluetooth
+            // route (AirPods) moves it in steps of several ms, so 8.6ms of
+            // margin is not enough. Mid-cycle gives ~21ms either way. Damage is
+            // now counted at the refresh (see above), so main-thread hiccups
+            // no longer trip this.
+            if dlLastWindowDamage >= 2, edge < 0.012,
                Date().timeIntervalSince(lastPhaseNudgeAt) > 15,
                !autoPaused, synchronizer.rate > 0 {
                 lastPhaseNudgeAt = Date()
@@ -646,11 +680,32 @@ final class ClassicDVSampleEngine {
         let index = Int64((media / frameDur).rounded(.down))
         if dlLastIndex >= 0 {
             let advance = index - dlLastIndex
-            dlTicks += 1
-            if advance == 0 { dlRepeats += 1 }
-            else if advance >= 2 { dlSkips += Int(advance - 1) }
+            let refreshDur = link.duration > 0 ? link.duration : frameDur
+            // Refreshes that went by since the last callback — more than one
+            // when the main thread swallowed callbacks. Those refreshes were
+            // still presented by the layer; they are not skips.
+            let refreshes = max(1, Int64(((link.targetTimestamp - dlLastTarget) / refreshDur).rounded()))
+            dlTicks += Int(refreshes)
+            dlMissedCallbacks += Int(refreshes - 1)
+            if abs(refreshDur - frameDur) / frameDur < 0.05 {
+                // Panel at the content's cadence: one frame per refresh.
+                if advance < refreshes { dlRepeats += Int(refreshes - advance) }
+                else if advance > refreshes { dlSkips += Int(advance - refreshes) }
+            } else {
+                // Panel at another rate (pulldown): legacy per-callback rule.
+                if advance == 0 { dlRepeats += 1 }
+                else if advance >= 2 { dlSkips += Int(advance - 1) }
+            }
+            // Clock steadiness: how far the media clock moved off the host
+            // clock between two refreshes. A clean timebase is well under 1ms;
+            // an audio-device clock (Bluetooth) moving in steps shows here.
+            let step = abs((media - dlLastMedia)
+                           - (link.targetTimestamp - dlLastTarget) * rateNow) * 1000
+            if step.isFinite, step > dlWorstClockStepMs { dlWorstClockStepMs = step }
         }
         dlLastIndex = index
+        dlLastTarget = link.targetTimestamp
+        dlLastMedia = media
         if dlWindowStartWall < 0 {
             dlWindowStartWall = link.timestamp
             dlWindowStartMedia = media
@@ -678,8 +733,8 @@ final class ClassicDVSampleEngine {
             $slowDecodes.mutate { slow = $0; $0 = 0 }
             $worstDecodeMs.mutate { worstDecode = $0; $0 = 0 }
             lastVsyncCensus = String(
-                format: "vsync %d/%dr/%ds clk%+.0fppm skew%.2f stalls%d(%dms) hand tight=%d minLead=%@ dec slow=%d worst=%dms phase=%@ minEdge=%@ steers=%d",
-                dlTicks, dlRepeats, dlSkips, ppm,
+                format: "vsync %d/%dr/%ds main missed=%d late=%dms clockStep=%.1fms clk%+.0fppm skew%.2f stalls%d(%dms) hand tight=%d minLead=%@ dec slow=%d worst=%dms phase=%@ minEdge=%@ steers=%d",
+                dlTicks, dlRepeats, dlSkips, dlMissedCallbacks, dlWorstLateMs, dlWorstClockStepMs, ppm,
                 lastQueuedVideoPTS - lastQueuedAudioPTS, gapCount, gapWorst,
                 tight, minLead == Int.max ? "-" : "\(minLead)ms", slow, worstDecode,
                 dlLastMedianPhaseMs < 0 ? "-" : String(format: "%.1fms", dlLastMedianPhaseMs),
@@ -690,6 +745,7 @@ final class ClassicDVSampleEngine {
             dlWindowSteers = 0
             dlLastWindowDamage = dlRepeats + dlSkips
             dlTicks = 0; dlRepeats = 0; dlSkips = 0
+            dlMissedCallbacks = 0; dlWorstLateMs = 0; dlWorstClockStepMs = 0
             dlWindowStartWall = link.timestamp
             dlWindowStartMedia = media
         }
@@ -2215,7 +2271,10 @@ final class ClassicDVSampleEngine {
                 pcmBatchFrames = 0
                 pcmBatchStartPTS = -1
             }
+            let readT0 = CFAbsoluteTimeGetCurrent()
             let readResult = av_read_frame(ictx, packet)
+            Self.noteSlowDemuxStep("read", since: readT0, threshold: 0.3,
+                                   extra: String(format: "pos=%lldMB", (ictx?.pointee.pb?.pointee.pos ?? 0) >> 20))
             if readResult < 0 {
                 if cancelled { break }
                 // Nothing ready on a non-blocking read: not an error, not the
@@ -2391,8 +2450,13 @@ final class ClassicDVSampleEngine {
             // and enqueue the LPCM samples — this is what makes TrueHD, DTS,
             // FLAC and friends playable on this engine.
             if !isVideo, decodeAudioIndices.contains(index) {
-                for pcm in decodeAudioPacket(packet, streamIndex: index, tb: tb) {
+                let decT0 = CFAbsoluteTimeGetCurrent()
+                let pcms = decodeAudioPacket(packet, streamIndex: index, tb: tb)
+                Self.noteSlowDemuxStep("audio decode", since: decT0, threshold: 0.1, extra: "")
+                for pcm in pcms {
+                    let enqT0 = CFAbsoluteTimeGetCurrent()
                     enqueueBounded(pcm, isVideo: false, generation: myGeneration)
+                    noteSlowEnqueue("audio", since: enqT0)
                 }
                 continue
             }
@@ -2413,7 +2477,9 @@ final class ClassicDVSampleEngine {
             ) else { continue }
             if displaySuppressed { Self.markDoNotDisplay(sample) }
 
+            let enqT0 = CFAbsoluteTimeGetCurrent()
             enqueueBounded(sample, isVideo: isVideo, generation: myGeneration)
+            noteSlowEnqueue(isVideo ? "video" : "audio", since: enqT0)
         }
         closeAudioDecoder()
         if subDecoder != nil { avcodec_free_context(&subDecoder) }
@@ -2455,6 +2521,28 @@ final class ClassicDVSampleEngine {
             }
         }
         lastAudioEndPTS = dur.isFinite && dur > 0 ? pts + dur : pts
+    }
+
+    /// Demux-thread step timing: any one step of the read loop that blocks
+    /// for long enough to drain the queues goes to the live probe, so a
+    /// "buffering with minutes cached" report names the step that froze.
+    private static func noteSlowDemuxStep(_ step: String, since t0: CFAbsoluteTime,
+                                          threshold: Double, extra: String) {
+        let took = CFAbsoluteTimeGetCurrent() - t0
+        guard took > threshold else { return }
+        ClassicPlayerProbe.event("dv", String(format: "demux SLOW %@ %dms %@", step, Int(took * 1000), extra))
+        ClassicPlayerProbe.count("dv.demux-slow")
+    }
+
+    private func noteSlowEnqueue(_ kind: String, since t0: CFAbsoluteTime) {
+        let took = CFAbsoluteTimeGetCurrent() - t0
+        guard took > 0.3 else { return }
+        queueLock.lock()
+        let v = videoQueue.count, a = audioQueue.count
+        queueLock.unlock()
+        ClassicPlayerProbe.event("dv", String(format: "demux SLOW enqueue %@ waited %dms (v=%d a=%d)",
+                                              kind, Int(took * 1000), v, a))
+        ClassicPlayerProbe.count("dv.demux-slow")
     }
 
     private func enqueueBounded(_ sample: CMSampleBuffer, isVideo: Bool, generation: Int) {
