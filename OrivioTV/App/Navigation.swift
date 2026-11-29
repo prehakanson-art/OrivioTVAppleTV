@@ -487,5 +487,34 @@ enum FocusProbe {
             MainActor.assumeIsolated { focusedFrame = frame }
         }
     }
+
+    /// Focus sits in the system search UI (`.searchable`'s field or keyboard).
+    /// The linear keyboard is one `UIKeyboard` strip across the whole top of
+    /// the page, so its frame never passes a "left edge of the page" test even
+    /// though nothing lies to its left. Asked of UIKit at the moment of the
+    /// press: focus can land in the keyboard without a focus-update
+    /// notification (opening the tab), which would leave a cached answer stale.
+    static var focusedInSystemSearch: Bool {
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first,
+              let item = UIFocusSystem.focusSystem(for: window)?.focusedItem else { return false }
+        return isSystemSearchInput(item)
+    }
+
+    private static func isSystemSearchInput(_ item: UIFocusItem) -> Bool {
+        var env: UIFocusEnvironment? = item
+        var depth = 0
+        while let e = env, depth < 40 {
+            if e is UISearchBar { return true }
+            // UIKit's own classes only (`UIKeyboard`, `UIKBFocusVCView`,
+            // `_UISearchControllerTVKeyboardContainerView` …) — never a match
+            // inside a SwiftUI generic type name.
+            let name = String(describing: type(of: e))
+            if ["UIKeyboard", "_UIKeyboard", "UIKB", "_UIKB", "_UISearchController"].contains(where: name.hasPrefix) { return true }
+            env = e.parentFocusEnvironment
+            depth += 1
+        }
+        return false
+    }
 }
 

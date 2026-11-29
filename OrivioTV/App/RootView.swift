@@ -418,6 +418,8 @@ struct MainShell: View {
     /// The focused view sits against the left edge of the page (not a grid or
     /// list inset beside Live TV's / Settings' own left column).
     private var focusedAtPageEdge: Bool {
+        // Search's linear keyboard spans the page; nothing lies left of it.
+        if FocusProbe.focusedInSystemSearch { return true }
         guard let f = FocusProbe.focusedFrame else { return true }
         // The right edge filters full-width ScrollView containers (they report
         // x=0 even when the focused tile is in the middle of the page).
