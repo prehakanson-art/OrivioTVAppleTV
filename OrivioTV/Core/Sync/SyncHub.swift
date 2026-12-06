@@ -29,7 +29,13 @@ final class SyncHub: ObservableObject {
         started = true
         isSignedIn = account.isSignedIn
         accountEmail = account.email
-        OrivioSync.shared.onError = { [weak self] e in self?.lastError = e }
+        // Equality-guarded: every successful sync AND every debounced push
+        // reports `nil`, and @Published fires on each write — re-rendering
+        // every screen showing sync status for no change.
+        OrivioSync.shared.onError = { [weak self] e in
+            guard let self, self.lastError != e else { return }
+            self.lastError = e
+        }
         account.onSignedIn = { [weak self] uid, interactive in
             guard let self else { return }
             self.isSignedIn = true

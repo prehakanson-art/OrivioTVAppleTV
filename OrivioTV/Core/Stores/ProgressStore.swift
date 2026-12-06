@@ -326,7 +326,10 @@ final class ProgressStore: ObservableObject, ProfileScoped {
         if e.poster == nil, let p = meta.poster { e.poster = p; changed = true }
         if e.background == nil, let b = meta.background { e.background = b; changed = true }
         if e.logo == nil, let l = meta.logo { e.logo = l; changed = true }
-        if e.name.isEmpty || e.name == e.metaID { e.name = meta.name; changed = true }
+        // Only when the name actually CHANGES: a catalogue that also answers
+        // with an empty (or id-as-name) title made this "change" nothing,
+        // republish `entries` and rewrite the history on every enrich pass.
+        if e.name.isEmpty || e.name == e.metaID, e.name != meta.name { e.name = meta.name; changed = true }
         if let s = e.season, let ep = e.episode, e.episodeTitle == nil,
            let v = meta.videos.first(where: { $0.season == s && $0.episode == ep }) {
             e.episodeTitle = v.title

@@ -488,17 +488,24 @@ final class GuideReminders: ObservableObject {
     func start() {
         guard timer == nil, !items.isEmpty else { return }
         let t = Timer(timeInterval: 20, repeats: true) { _ in Task { @MainActor in GuideReminders.shared.check() } }
-        RunLoop.main.add(t, forMode: .common)
+        // `.default`, not `.common`: a 20 s reminder check has no business
+        // firing inside the tracking mode that focus/scroll animations use.
+        RunLoop.main.add(t, forMode: .default)
         timer = t
         check()
     }
 
     func check(now: Date = Date()) {
-        items.removeAll { $0.end <= now }
+        // Only touch `items` when something actually expired. It is
+        // @Published, so an unconditional `removeAll` re-rendered every
+        // observer of the guide — and the `save()` below rewrote the same
+        // blob to UserDefaults — every 20 s for as long as one reminder was set.
+        let expired = items.contains { $0.end <= now }
+        if expired { items.removeAll { $0.end <= now } }
         // Fire from 60 s before the start until 10 min in (the app may have been closed at the time).
         guard due == nil, let r = items.first(where: { $0.start.timeIntervalSince(now) < 60 && now.timeIntervalSince($0.start) < 600 }) else {
             if items.isEmpty { timer?.invalidate(); timer = nil }
-            save()
+            if expired { save() }
             return
         }
         items.removeAll { $0.id == r.id }

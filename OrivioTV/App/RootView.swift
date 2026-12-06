@@ -12,13 +12,24 @@ struct RootView: View {
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var liveTV: LiveTVSettingsStore
-    @EnvironmentObject private var toasts: ToastCenter
+    /// Held, NOT observed — `ToastOverlay` observes it itself. As an
+    /// @EnvironmentObject here every toast re-ran the ROOT body twice (show,
+    /// then hide 2.6 s later), player cover included. Same instance as the
+    /// environment's (`AppStores.toasts` is `ToastCenter.shared`).
+    private let toasts = ToastCenter.shared
 
     @StateObject private var router = Router()
     @StateObject private var focusRouter = ContentFocusRouter()
     @StateObject private var edges = FocusEdgeObserver()
     @ObservedObject private var presenter = PlayerPresenter.shared
-    @StateObject private var sync = SyncHub.shared
+    /// Held, NOT observed. Nothing in this body reads the hub's published
+    /// state (only `start()` / `appBecameActive()` are called), but as a
+    /// @StateObject every auto-sync — `isSyncing` on, `lastSync`, `isSyncing`
+    /// off, every 30 s (90 s on A8/A10X), light syncs mid-film included —
+    /// re-ran the ROOT body three times, and with it the full-screen player
+    /// cover's content. The screens that show sync state observe
+    /// `SyncHub.shared` themselves.
+    private let sync = SyncHub.shared
     @ObservedObject private var trailers = TrailerPresenter.shared
     @ObservedObject private var reminders = GuideReminders.shared
     @ObservedObject private var info = InfoPresenter.shared
@@ -540,7 +551,11 @@ struct TabRoot: View {
 
     /// The tab's page stack, rendered directly (the system NavigationStack shifted
     /// pages half a screen down when several tabs were mounted). The root stays
-    /// mounted underneath so it keeps its state; only the top page is built.
+    /// mounted underneath so it keeps its state; of the pushed pages only the
+    /// top one is built — except browse grids (See All, Discover, a company…),
+    /// which stay mounted, hidden, under the title opened from them. Rebuilt,
+    /// they came back on Back reloaded from page one and scrolled to the top
+    /// instead of on the poster the viewer left.
     var body: some View {
         #if DEBUG
         let _ = BodyCounter.hit("TabRoot")
@@ -552,18 +567,26 @@ struct TabRoot: View {
                 .opacity(path.isEmpty ? 1 : 0)
                 .disabled(!path.isEmpty)
                 .onExitCommand(perform: onBackAtRoot)
-            if let top = path.last {
-                RouteDestination(route: top)
-                    .frame(width: 1920, height: 1080, alignment: .topLeading)
-                    .id(path.count)
-                    .onExitCommand {
-                        router.pop()
-                        if router.isAtRoot {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { focusRouter.restore(tab: tab) }
+            // Identity is the stack position (as `.id(path.count)` was for the
+            // top page alone), so a kept grid is the same view when it is top again.
+            ForEach(Array(path.enumerated()), id: \.offset) { i, route in
+                let isTop = i == path.count - 1
+                if isTop || Self.keepsMounted(route) {
+                    RouteDestination(route: route)
+                        .frame(width: 1920, height: 1080, alignment: .topLeading)
+                        .opacity(isTop ? 1 : 0)
+                        .disabled(!isTop)
+                        .environment(\.isTopPage, isTop)
+                        .onExitCommand {
+                            guard isTop else { return }
+                            router.pop()
+                            if router.isAtRoot {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { focusRouter.restore(tab: tab) }
+                            }
                         }
-                    }
-                    .transition(.opacity)
-                    .zIndex(1)
+                        .transition(.opacity)
+                        .zIndex(Double(i + 1))
+                }
             }
         }
         .animation(.easeInOut(duration: 0.25), value: path.count)
@@ -597,6 +620,16 @@ struct TabRoot: View {
 
     }
 
+    /// Pushed pages that stay mounted (hidden, disabled) while a page is over
+    /// them: plain poster grids, whose state is the point of going Back to them.
+    /// Pages with focus rows or players (Detail, a show's episodes) are rebuilt.
+    private static func keepsMounted(_ route: Route) -> Bool {
+        switch route {
+        case .catalogSeeAll, .discover, .tmdbCompany, .tmdbCollection, .collection, .mediaServerLibrary: return true
+        default: return false
+        }
+    }
+
     @ViewBuilder private var root: some View {
         switch tab {
         case .home: HomeView(scope: .all)
@@ -612,6 +645,14 @@ struct TabRoot: View {
 }
 
 private struct CurrentTabKey: EnvironmentKey { static let defaultValue: AppTab = .home }
+private struct IsTopPageKey: EnvironmentKey { static let defaultValue = true }
+extension EnvironmentValues {
+    /// False while another page is pushed over this one (a kept browse grid).
+    var isTopPage: Bool {
+        get { self[IsTopPageKey.self] }
+        set { self[IsTopPageKey.self] = newValue }
+    }
+}
 private struct NavHasFocusKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
     /// The rail / top bar holds focus (pages keep hidden helpers out of its reach).

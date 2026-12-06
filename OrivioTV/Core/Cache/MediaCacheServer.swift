@@ -55,6 +55,20 @@ final class MediaCacheServer {
     /// Serving chunk: big enough to saturate a LAN hop, small enough to keep
     /// per-connection memory trivial.
     private static let chunk = 1 << 20
+    /// Serving chunk for a PLAYBACK reader (`mediaRead`), when that much is
+    /// already on disk.
+    ///
+    /// Each chunk is a full round trip — `send`, wait for `contentProcessed`,
+    /// hop back onto `q` (the disk read is now off `q` and one chunk ahead,
+    /// see `readChunk`) — and `q` is the same serial
+    /// queue every download worker's data and flushes land on. At 1 MB a hop
+    /// that ceiling measured ~20 MB/s on the A10X while the pool was filling
+    /// the archive: fine for a typical film, but a 129 GB UHD remux
+    /// (Back to the Future, ~150 Mbps average) needs ~19 MB/s, so every
+    /// hiccup on `q` drained both queues and the direct engine held for
+    /// 3–5 s, "minutes cached" and all. Bigger hops cut the round trips per
+    /// second of film several times over. Halved on the 2 GB box.
+    private static let mediaChunk = PerformanceProfile.isLowPower ? 4 << 20 : 8 << 20
 
     // MARK: Session state (queue-confined)
 
@@ -99,6 +113,14 @@ final class MediaCacheServer {
     private var token = ""
     private var fileURL: URL?
     private var writeHandle: FileHandle?
+    /// The descriptor hole punches run on, OFF `q` (see `schedulePunch`). Its
+    /// own handle, never closed explicitly: every queued punch holds it, so the
+    /// descriptor lives until the last punch lands — a session teardown that
+    /// closes `writeHandle` must not leave a punch aimed at a recycled fd.
+    private var punchHandle: FileHandle?
+    /// Spans handed to `punchQ` and not yet punched (on q), by job. A download
+    /// write into one is dropped: the punch would land after it and take it.
+    private var pendingPunches: [UUID: (start: Int64, end: Int64)] = [:]
     private var totalLength: Int64 = -1          // -1 until the first response
     /// Sorted, merged, non-overlapping half-open byte ranges present on disk.
     private var ranges: [CachedRange] = []
@@ -126,6 +148,24 @@ final class MediaCacheServer {
     private var listenerBuiltAt = Date.distantPast
     private var lifecycleObserved = false
     private var connections: [ObjectIdentifier: NWConnection] = [:]
+    /// A cache-file read running on `diskReadQ` for one connection (on q).
+    private final class PendingRead {
+        let offset: Int64
+        /// Who takes the bytes; nil for a read-ahead nobody is waiting on yet.
+        var then: ((Data?) -> Void)?
+        /// The connection went away mid-read: close the reader when it lands.
+        var closeWhenDone = false
+        init(offset: Int64) { self.offset = offset }
+    }
+    private var readsInFlight: [ObjectIdentifier: PendingRead] = [:]
+    /// Read-ahead chunks that landed before the chain asked for them (on q).
+    private var readyChunks: [ObjectIdentifier: (offset: Int64, data: Data?)] = [:]
+    private var lastSlowDiskReadNote = Date.distantPast
+    /// Cache-file reads, off `q`. Concurrent: each connection has at most one
+    /// read in flight, and a scrub-preview reader must not queue behind the
+    /// playback reader's read-ahead.
+    private static let diskReadQ = DispatchQueue(label: "orivio.hybridcache.read",
+                                                 qos: .userInitiated, attributes: .concurrent)
     /// The download POOL. One connection is throttled by the provider, not by
     /// the link — several pulling different chunks is how a 22 GB remux keeps
     /// ahead of playback instead of losing to it by half.
@@ -975,6 +1015,8 @@ final class MediaCacheServer {
             guard let handle = try? FileHandle(forWritingTo: file) else { return nil }
             fileURL = file
             writeHandle = handle
+            punchHandle = try? FileHandle(forWritingTo: file)
+            pendingPunches = [:]
             fetchCursor = 0
             archiveOrigin = 0
             archiveOriginSet = false
@@ -1056,6 +1098,7 @@ final class MediaCacheServer {
         connections.removeAll()
         try? writeHandle?.close()
         writeHandle = nil
+        punchHandle = nil
         // RENAME HERE, UNLINK ELSEWHERE. Freeing a multi-gigabyte cache file is
         // real filesystem work — more of it once a windowed session has shredded
         // the file into hundreds of extents with `F_PUNCHHOLE` — and this
@@ -1598,11 +1641,12 @@ final class MediaCacheServer {
     private func serve(_ connection: NWConnection, reader: FileHandle,
                        offset: Int64, endExclusive: Int64, stalledSince: Date?,
                        cacheOnly: Bool = false, mediaRead: Bool = false) {
-        guard connections[ObjectIdentifier(connection)] != nil else {
-            try? reader.close(); return
+        let key = ObjectIdentifier(connection)
+        guard connections[key] != nil else {
+            closeReader(reader, key); return
         }
         if offset >= endExclusive {
-            try? reader.close()
+            closeReader(reader, key)
             finish(connection)
             return
         }
@@ -1611,7 +1655,7 @@ final class MediaCacheServer {
             // Cache-only lane: the coverage edge is the end of the story —
             // close rather than wait for the network to catch up.
             if cacheOnly {
-                try? reader.close()
+                closeReader(reader, key)
                 drop(connection)
                 return
             }
@@ -1664,7 +1708,7 @@ final class MediaCacheServer {
                             + " — the download is still running")
                     }
                 }
-                try? reader.close()
+                closeReader(reader, key)
                 drop(connection)
                 return
             }
@@ -1701,16 +1745,105 @@ final class MediaCacheServer {
             }
             return
         }
-        let count = Int(min(Int64(Self.chunk), available - offset))
-        try? reader.seek(toOffset: UInt64(offset))
-        guard let data = try? reader.read(upToCount: count), !data.isEmpty else {
-            try? reader.close(); drop(connection); return
+        let count = Int(min(Int64(mediaRead ? Self.mediaChunk : Self.chunk), available - offset))
+        // The read-ahead already holds this chunk: straight onto the wire.
+        if let r = readyChunks.removeValue(forKey: key) {
+            if r.offset == offset {
+                sendChunk(connection, reader: reader, offset: offset, data: r.data,
+                          endExclusive: endExclusive, cacheOnly: cacheOnly, mediaRead: mediaRead)
+                return
+            }
+        }
+        // A read for this connection is still on the disk queue (the
+        // read-ahead): never two at once on one file handle — wait for it.
+        if let pending = readsInFlight[key] {
+            if pending.offset == offset {
+                pending.then = { [weak self] data in
+                    self?.sendChunk(connection, reader: reader, offset: offset, data: data,
+                                    endExclusive: endExclusive, cacheOnly: cacheOnly, mediaRead: mediaRead)
+                }
+            } else {
+                pending.then = { [weak self] _ in
+                    self?.serve(connection, reader: reader, offset: offset,
+                                endExclusive: endExclusive, stalledSince: nil,
+                                cacheOnly: cacheOnly, mediaRead: mediaRead)
+                }
+            }
+            return
+        }
+        readChunk(reader, key, offset: offset, count: count, mediaRead: mediaRead) { [weak self] data in
+            self?.sendChunk(connection, reader: reader, offset: offset, data: data,
+                            endExclusive: endExclusive, cacheOnly: cacheOnly, mediaRead: mediaRead)
+        }
+    }
+
+    /// One read of the cache file, OFF `q`, for a connection whose chain is
+    /// waiting on it (`then`) or ahead of it (`then == nil`: the read-ahead).
+    ///
+    /// The disk read used to run on `q` and the next one only started once the
+    /// previous chunk had been fully handed over: stop-and-wait, with a cold
+    /// 8 MB flash read — measured 0.3–1.6 s while the pool was writing — as
+    /// dead air on the socket every time. A 129 GB UHD remux needs ~19 MB/s
+    /// sustained; it got 11–16 MB/s through the busy stretches and the direct
+    /// engine stuttered on its queue holds. Now the next chunk is read while
+    /// this one is on the wire, and the read no longer queues behind the
+    /// pool's writes on `q`.
+    private func readChunk(_ reader: FileHandle, _ key: ObjectIdentifier,
+                           offset: Int64, count: Int, mediaRead: Bool,
+                           then: ((Data?) -> Void)?) {
+        let pending = PendingRead(offset: offset)
+        pending.then = then
+        readsInFlight[key] = pending
+        let queued = CFAbsoluteTimeGetCurrent()
+        Self.diskReadQ.async { [weak self] in
+            var data: Data?
+            do {
+                try reader.seek(toOffset: UInt64(offset))
+                data = try reader.read(upToCount: count)
+            } catch { data = nil }
+            let ms = (CFAbsoluteTimeGetCurrent() - queued) * 1000
+            guard let self else { try? reader.close(); return }
+            self.q.async {
+                if self.readsInFlight[key] === pending { self.readsInFlight.removeValue(forKey: key) }
+                if pending.closeWhenDone { try? reader.close(); return }
+                if mediaRead, ms > 250 { self.noteSlowDiskRead(ms: ms, bytes: count) }
+                if let then = pending.then {
+                    then(data)
+                } else {
+                    self.readyChunks[key] = (offset, data)
+                }
+            }
+        }
+    }
+
+    /// Hand a chunk to the player, and start reading the one after it.
+    private func sendChunk(_ connection: NWConnection, reader: FileHandle, offset: Int64, data: Data?,
+                           endExclusive: Int64, cacheOnly: Bool, mediaRead: Bool) {
+        let key = ObjectIdentifier(connection)
+        guard connections[key] != nil else { closeReader(reader, key); return }
+        guard let data, !data.isEmpty else {
+            closeReader(reader, key); drop(connection); return
+        }
+        let next = offset + Int64(data.count)
+        #if DEBUG
+        if mediaRead { startLagSamplerIfNeeded() }
+        #endif
+        // READ AHEAD while this chunk is on the wire, so the socket never sits
+        // idle through a disk read. Only what is already on disk, and only for
+        // the playback reader — the region between its read offset and the
+        // coverage edge is what eviction protects for the live reader.
+        if mediaRead, next < endExclusive, readsInFlight[key] == nil {
+            let available = min(coverageEnd(from: next), endExclusive)
+            if available > next {
+                readChunk(reader, key, offset: next,
+                          count: Int(min(Int64(Self.mediaChunk), available - next)),
+                          mediaRead: true, then: nil)
+            }
         }
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             self.q.async {
-                if error != nil { try? reader.close(); self.drop(connection); return }
-                let next = offset + Int64(data.count)
+                if error != nil { self.closeReader(reader, key); self.drop(connection); return }
                 if mediaRead {
                     self.reapStalledWorkers()
                     self.unblockFrontier()
@@ -1726,6 +1859,46 @@ final class MediaCacheServer {
                            cacheOnly: cacheOnly, mediaRead: mediaRead)
             }
         })
+    }
+
+    /// Close a connection's reader — but never under a read still running on
+    /// the disk queue: that read closes it when it lands instead (a closed
+    /// descriptor's number can be handed to the next file opened).
+    private func closeReader(_ reader: FileHandle, _ key: ObjectIdentifier) {
+        readyChunks.removeValue(forKey: key)
+        if let pending = readsInFlight[key] {
+            pending.closeWhenDone = true
+            pending.then = nil
+        } else {
+            try? reader.close()
+        }
+    }
+
+    #if DEBUG
+    /// How long `q` makes a one-line job wait, sampled once a second while a
+    /// playback reader is active — the other half of a slow chunk round trip.
+    private var lagTimer: DispatchSourceTimer?
+    private func startLagSamplerIfNeeded() {
+        guard lagTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak self] in
+            let sent = CFAbsoluteTimeGetCurrent()
+            self?.q.async {
+                let lag = (CFAbsoluteTimeGetCurrent() - sent) * 1000
+                if lag > 250 { PlayerProbe.event("cache", String(format: "q busy %.0fms", lag)) }
+            }
+        }
+        timer.resume()
+        lagTimer = timer
+    }
+    #endif
+
+    private func noteSlowDiskRead(ms: Double, bytes: Int) {
+        let now = Date()
+        guard now.timeIntervalSince(lastSlowDiskReadNote) > 2 else { return }
+        lastSlowDiskReadNote = now
+        PlayerProbe.event("cache", String(format: "disk read %dMB took %.0fms", bytes >> 20, ms))
     }
 
     private func finish(_ connection: NWConnection) {
@@ -2017,6 +2190,12 @@ final class MediaCacheServer {
         // the write (the file is deleted moments from now anyway) so the swap
         // gets the queue in milliseconds instead of after the backlog.
         guard !sessionSwapPending else { return }
+        // A punch still queued for these bytes would land AFTER this write
+        // and take them. Leave the span uncovered; the pool fetches it again.
+        if !pendingPunches.isEmpty {
+            let end = offset + Int64(data.count)
+            if pendingPunches.values.contains(where: { $0.start < end && offset < $0.end }) { return }
+        }
         do {
             try writeHandle.seek(toOffset: UInt64(offset))
             try writeHandle.write(contentsOf: data)
@@ -3088,6 +3267,7 @@ final class MediaCacheServer {
     private func reclaimCacheFileLocked() {
         try? writeHandle?.close()
         writeHandle = nil
+        punchHandle = nil
         if let fileURL {
             let doomed = fileURL.deletingLastPathComponent()
                 .appendingPathComponent("expired-\(UUID().uuidString).bin")
@@ -3181,10 +3361,58 @@ final class MediaCacheServer {
     /// blocks to the filesystem. Bounds are block-aligned inward; the caller
     /// removes exactly the same aligned span from `ranges`.
     private func punchHole(from start: Int64, to end: Int64) -> Bool {
-        guard let fd = writeHandle?.fileDescriptor else { return false }
-        var hole = fpunchhole_t(fp_flags: 0, reserved: 0,
-                                fp_offset: off_t(start), fp_length: off_t(end - start))
-        return fcntl(fd, F_PUNCHHOLE, &hole) == 0
+        schedulePunch(from: start, to: end)
+    }
+
+    /// Hole punches, one job at a time.
+    private static let punchQ = DispatchQueue(label: "orivio.hybridcache.punch", qos: .utility)
+    /// Punched per step, with a breath between steps.
+    private static let punchStepBytes: Int64 = 8 * 1_048_576
+
+    /// Punch `start..<end` out of the cache file OFF `q`, a step at a time.
+    ///
+    /// It ran on `q`, 256 MB in one `F_PUNCHHOLE`, and on the A10X with the
+    /// pool writing that one call held `q` for 4–10 SECONDS (`q busy 10019ms`
+    /// right beside `evicted 256MB`). `q` is the queue every playback chunk
+    /// hops through, so each eviction starved the direct engine into an
+    /// underrun hold with minutes of film cached ahead — the Back to the
+    /// Future stutter. The caller has already dropped the span from `ranges`,
+    /// so nobody reads it; `pendingPunches` keeps a write from landing in it
+    /// before the punch does. Small steps with a pause between them let the
+    /// player's reads and the pool's writes through: APFS serialises I/O on
+    /// the file behind a punch.
+    private func schedulePunch(from start: Int64, to end: Int64) -> Bool {
+        guard let handle = punchHandle, end > start else { return false }
+        let job = UUID()
+        pendingPunches[job] = (start, end)
+        Self.punchQ.async { [weak self] in
+            let began = CFAbsoluteTimeGetCurrent()
+            let fd = handle.fileDescriptor
+            var at = start
+            var ok = true
+            while at < end {
+                let stepEnd = min(end, at + Self.punchStepBytes)
+                var hole = fpunchhole_t(fp_flags: 0, reserved: 0,
+                                        fp_offset: off_t(at), fp_length: off_t(stepEnd - at))
+                if fcntl(fd, F_PUNCHHOLE, &hole) != 0 { ok = false; break }
+                at = stepEnd
+                if at < end { usleep(15_000) }
+            }
+            let ms = (CFAbsoluteTimeGetCurrent() - began) * 1000
+            withExtendedLifetime(handle) {}
+            self?.q.async {
+                guard let self else { return }
+                self.pendingPunches.removeValue(forKey: job)
+                if !ok, !self.evictionBroken {
+                    self.evictionBroken = true
+                    NSLog("[OrivioCache] F_PUNCHHOLE failed — window can't slide, capping at budget")
+                    PlayerViewModel.colorTrail("cache: hole punch failed — window frozen at budget")
+                }
+                PlayerProbe.event("cache", String(format: "punched %dMB off the serving queue in %.0fms%@",
+                                                  Int((end - start) >> 20), ms, ok ? "" : " — FAILED"))
+            }
+        }
+        return true
     }
 
     /// Free `target` bytes, taking the film that has been cached LONGEST first.
