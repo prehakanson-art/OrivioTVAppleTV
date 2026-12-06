@@ -323,3 +323,59 @@ enum ClassicRejectedLinks {
         NSLog("[OrivioAutoLink] link cleared for %@ (watched past the threshold)", titleKey)
     }
 }
+
+/// Dolby Vision switched off by hand for ONE file (Video tab → Dolby Vision).
+///
+/// Some DV grades come out noticeably darker than the same file's HDR10 base
+/// layer on a given TV. The direct engine can already play that base layer
+/// (`forceHDR10`: the DV NALs are dropped and the panel is asked for HDR10),
+/// so this only remembers which files the viewer wants played that way.
+/// Keyed by the FILE, not the title: another release of the same film may
+/// look fine in DV, and debrid links change on every resolve, so the key is
+/// the release's file name (or torrent hash + file index) rather than a URL.
+@MainActor
+enum ClassicDVFileChoice {
+    private static let key = "orivio.player.dvOffFiles.v1"
+    private static let limit = 300
+    /// Most recent last. Mirrored in memory: the panel asks on every redraw.
+    private static var mirror: [String]?
+
+    private static var offFiles: [String] {
+        if let mirror { return mirror }
+        let stored = UserDefaults.standard.stringArray(forKey: key) ?? []
+        mirror = stored
+        return stored
+    }
+
+    /// A stable name for the file behind a stream, or nil when there is none.
+    static func fileKey(_ stream: Stream) -> String? {
+        if let name = stream.behaviorHints?.filename?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return "file:" + name.lowercased()
+        }
+        if let hash = stream.infoHash, !hash.isEmpty {
+            return "hash:\(hash.lowercased()):\(stream.fileIdx ?? -1)"
+        }
+        if let s = stream.url, let url = URL(string: s) {
+            let last = url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
+            // A real file name ("Movie.2019.2160p…mkv"), not an opaque token.
+            if last.contains("."), last.count > 8 { return "file:" + last.lowercased() }
+            return "url:\(url.host ?? "")\(url.path)"
+        }
+        return nil
+    }
+
+    static func isOff(_ stream: Stream) -> Bool {
+        guard let k = fileKey(stream) else { return false }
+        return offFiles.contains(k)
+    }
+
+    static func set(_ stream: Stream, off: Bool) {
+        guard let k = fileKey(stream) else { return }
+        var list = offFiles.filter { $0 != k }
+        if off { list.append(k) }
+        if list.count > limit { list.removeFirst(list.count - limit) }
+        mirror = list
+        UserDefaults.standard.set(list, forKey: key)
+    }
+}

@@ -1918,6 +1918,24 @@ final class ClassicPlayerViewModel: ObservableObject {
                     needsDolbyVision: true, timeoutSeconds: audioOnly ? 3 : 5
                 )
             }
+            // A probe that TIMED OUT learned nothing either. Seen on the device
+            // right after a relaunch, resuming Back to the Future 93 minutes in:
+            // the cache spent ~3s re-resolving the debrid link, then had to
+            // fetch the MKV's tail (cues) from the origin, and the 5s budget ran
+            // out at 5.16s — `no DV profile`, and the film played the rest of the
+            // session on FFmpeg without Dolby Vision. Those bytes are on disk
+            // now, so a second look answers fast. Dolby Vision titles only (an
+            // audio-only hint is not worth the wait), and well inside the 30s
+            // load watchdog.
+            if probe.durationSeconds == 0, !probe.hasHEVC, !probe.hasAVC,
+               !audioOnly, !Task.isCancelled {
+                ClassicPlayerProbe.event("dv", "DV-first preflight learned nothing — one longer retry")
+                probe = await ClassicStreamProbe.inspect(
+                    url: url.absoluteString,
+                    needsStyledASS: false, needsHDR10Plus: false,
+                    needsDolbyVision: true, timeoutSeconds: 8
+                )
+            }
             preflightDone(probe.dvProfile.map { "DV profile \($0)" } ?? "no DV profile")
             guard let self, !Task.isCancelled, !self.isExiting,
                   // A newer load (source switch, episode change) superseded this
@@ -1982,6 +2000,18 @@ final class ClassicPlayerViewModel: ObservableObject {
                 dvOK = true
                 p7BaseLayerForAudio = true
             }
+            // DOLBY VISION OFF FOR THIS FILE (Video tab → Dolby Vision). Same
+            // lever as above — drop the DV NALs, play the HDR10 base layer,
+            // ask the panel for HDR10 — chosen by the viewer because this
+            // file's DV grade looks too dark on their TV. Only where the base
+            // layer IS HDR10 (P7, P8.1): a P5 base is IPT-PQ and would play
+            // green and purple without its RPU.
+            let dvOffByViewer = (profile == 7 || profile == 8) && probe.isPQ
+                && ClassicDVFileChoice.isOff(entry.stream)
+            if dvOffByViewer {
+                dvOK = true
+                Self.dvTrail("Dolby Vision off for this file (viewer's choice) — HDR10 base layer")
+            }
             // A display with NO Dolby Vision mode may still reach this engine
             // now — an Atmos-hinted title qualifies on audio alone. It must
             // only take the path when the file carries no DV at all (profile
@@ -1989,7 +2019,7 @@ final class ClassicPlayerViewModel: ObservableObject {
             // and nothing DV-related happens. Handing a DV feed to a panel
             // that has no DV mode is the one thing the old display gate was
             // protecting against, and it still does its job here.
-            if profile > 0, !DynamicRange.availableHDRModes.contains(.dolbyVision) {
+            if profile > 0, !dvOffByViewer, !DynamicRange.availableHDRModes.contains(.dolbyVision) {
                 dvOK = false
                 Self.dvTrail("direct engine declined: DV profile \(profile) but the display has no DV mode")
             }
@@ -2080,7 +2110,7 @@ final class ClassicPlayerViewModel: ObservableObject {
             // See `p7BaseLayerForAudio`. Otherwise unchanged: FEL titles keep
             // true DV (the HDR10-base experiment exonerated the converted
             // metadata), and this stays available as a diagnostic lever.
-            let felHDR10 = p7BaseLayerForAudio
+            let felHDR10 = p7BaseLayerForAudio || dvOffByViewer
             // One read for both fields — this used to look the title up twice
             // in the same expression.
             let titleMemory = ClassicPlaybackMemory.memory(for: self.meta.id)
@@ -2115,7 +2145,10 @@ final class ClassicPlayerViewModel: ObservableObject {
             engine.onTime = { [weak self, weak engine] seconds in
                 guard let self, let engine, self.dvDirectEngine === engine else { return }
                 self.position = seconds
-                self.clock.position = seconds
+                // Equality-guarded: this tick keeps firing every 0.5s through
+                // a PAUSE with the same `seconds`, and an unguarded write to a
+                // @Published re-rendered every time readout on each one.
+                if self.clock.position != seconds { self.clock.position = seconds }
                 // This engine's `playableTime`. Without it `buffered` stays 0
                 // for the whole session and every buffer-health gate is dead.
                 let ahead = max(engine.bufferedUpTo, seconds)
@@ -2243,7 +2276,9 @@ final class ClassicPlayerViewModel: ObservableObject {
                     // conversion it is, the same honesty the remux path kept.
                     let realProfile = engine.detectedDVProfile > 0 ? engine.detectedDVProfile : profile
                     let dvLabel: String
-                    if engine.forceHDR10 {
+                    if engine.forceHDR10, dvOffByViewer {
+                        dvLabel = "Native HDR10 (Dolby Vision off for this file — base layer)"
+                    } else if engine.forceHDR10 {
                         dvLabel = p7BaseLayerForAudio
                             ? "Native HDR10 (P7 base layer — kept the Dolby audio bitstream)"
                             : "Native HDR10 (P7 FEL base layer, direct sample feed)"
@@ -5054,7 +5089,7 @@ final class ClassicPlayerViewModel: ObservableObject {
     private func cancelPendingTransportIntents() {
         seekDebounceTask?.cancel()
         seekDebounceTask = nil
-        pendingSeekDelta = 0
+        if pendingSeekDelta != 0 { pendingSeekDelta = 0 }   // @Published: skip equal writes
         nudgeStreak = 0
         scrubTimeoutTask?.cancel()
         scrubTimeoutTask = nil
@@ -6277,12 +6312,23 @@ final class ClassicPlayerViewModel: ObservableObject {
         if let last = lastPlayPauseDelivery, last.source != source, !last.paired,
            now.timeIntervalSince(last.at) < Self.playPausePairingWindow {
             lastPlayPauseDelivery?.paired = true
+            ClassicPlayerProbe.event("transport", String(format: "⏯ duplicate delivery folded (%dms after the first)",
+                                                          Int(now.timeIntervalSince(last.at) * 1000)))
             return false
         }
         lastPlayPauseDelivery = (source, now, false)
         return true
     }
-    private static let playPausePairingWindow: TimeInterval = 0.1
+    /// Was 0.1 s, from the simulator's 4–17 ms. On the A10X the SECOND delivery
+    /// queues behind the first one's main-thread work — a PAUSE (save, overlay,
+    /// a full player re-render) — and the device probe caught it landing 113 ms
+    /// late: counted as a second press, so one ⏯ paused and instantly resumed,
+    /// and the viewer's next ⏯ became "press 3" and fired the blind display
+    /// re-sync ("pausing sometimes makes the screen reconnect"). 0.4 s still
+    /// keeps a deliberate double press as two: each press's second delivery
+    /// pairs with its OWN first one (a same-source delivery never pairs, and a
+    /// paired delivery is never paired again).
+    private static let playPausePairingWindow: TimeInterval = 0.4
 
     func togglePlayPause() {
         // The triple-press display re-sync is checked FIRST, before every other
@@ -6517,7 +6563,7 @@ final class ClassicPlayerViewModel: ObservableObject {
         }
         seekDebounceTask?.cancel()
         seekDebounceTask = nil
-        pendingSeekDelta = 0
+        if pendingSeekDelta != 0 { pendingSeekDelta = 0 }   // @Published: skip equal writes
         nudgeStreak = 0
         let target = max(0, min(seconds, duration > 0 ? duration - 1 : seconds))
         ClassicPlayerProbe.event("seek", String(format: "SEEK %.1f -> %.1f autoPlay=%@ (was playing=%@)",
@@ -6959,7 +7005,7 @@ final class ClassicPlayerViewModel: ObservableObject {
         // the preview window had nothing but the handful of sparse coarse frames
         // to draw and almost always found none near the finger.
         startFineThumbnailsIfNeeded(around: start)
-        overlay = .none
+        if overlay != .none { overlay = .none }   // @Published: skip equal writes
         position = start
         scrubAnchor = start
         scrubValue = start
@@ -6968,9 +7014,9 @@ final class ClassicPlayerViewModel: ObservableObject {
         // picture out from under the target the viewer is aiming at.
         seekDebounceTask?.cancel()
         seekDebounceTask = nil
-        pendingSeekDelta = 0
+        if pendingSeekDelta != 0 { pendingSeekDelta = 0 }   // @Published: skip equal writes
         nudgeStreak = 0
-        isScrubbing = true
+        if !isScrubbing { isScrubbing = true }
         scrubDragInContact = false   // only a real drag arms the commit click
         sceneWindowHadFrame = nil
         ClassicPlayerProbe.event("scrub", String(format: "BEGIN at %.1f (%@, resume=%@)",
@@ -7177,7 +7223,7 @@ final class ClassicPlayerViewModel: ObservableObject {
             wheelHoldTask?.cancel()
             wheelHoldTask = nil
             wheelHoldPending = false
-            wheelEngaged = false
+            if wheelEngaged { wheelEngaged = false }   // @Published: skip equal writes
             wheelLastAngle = nil
             wheelHoldOrigin = nil
             // A lift IS activity. While the finger rests the timeout is re-armed
@@ -7320,7 +7366,7 @@ final class ClassicPlayerViewModel: ObservableObject {
         wheelHoldTask?.cancel()
         wheelHoldTask = nil
         wheelLastAngle = nil
-        wheelEngaged = false
+        if wheelEngaged { wheelEngaged = false }   // @Published: skip equal writes
         wheelTouching = false
         wheelHoldOrigin = nil
     }
@@ -7536,7 +7582,7 @@ final class ClassicPlayerViewModel: ObservableObject {
     /// Fire the accumulated nudge and clear the preview.
     private func commitPendingNudge() {
         let delta = pendingSeekDelta
-        pendingSeekDelta = 0
+        if pendingSeekDelta != 0 { pendingSeekDelta = 0 }   // @Published: skip equal writes
         nudgeStreak = 0
         guard delta != 0 else { return }
         lastNudgeCommitAt = Date()
@@ -8858,9 +8904,28 @@ final class ClassicPlayerViewModel: ObservableObject {
     /// the invisible catcher would stay unfocused and the remote would go dead
     /// the moment the intro window closed.
     private func setSkipIntroActive(_ active: Bool) {
-        skipIntroActive = active
+        if skipIntroActive != active { skipIntroActive = active }
         if !active, skipIntroFocused { skipIntroFocused = false }
+        // The pill offers itself for a few seconds, not for the whole intro:
+        // left unpressed it sat over the picture until the intro ran out
+        // (minutes, on a long recap). After `skipIntroOfferSeconds` it goes
+        // away and that intro counts as dismissed — exactly what a press of
+        // Back on it would do — so the next tick does not raise it again.
+        // Rewinding to before the intro re-arms it as usual (`updateSkipIntro`).
+        skipIntroHideTask?.cancel()
+        skipIntroHideTask = nil
+        guard active, let shownFor = introChapter?.start else { return }
+        skipIntroHideTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.skipIntroOfferSeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.skipIntroActive,
+                  self.introChapter?.start == shownFor else { return }
+            ClassicPlayerProbe.event("skip", "skip intro pill timed out unpressed")
+            self.dismissedIntroStart = shownFor
+            self.setSkipIntroActive(false)
+        }
     }
+    private var skipIntroHideTask: Task<Void, Never>?
+    private static let skipIntroOfferSeconds: Double = 7
 
     /// Jump past the intro chapter.
     func skipIntro() {
@@ -8937,6 +9002,40 @@ final class ClassicPlayerViewModel: ObservableObject {
     /// the throttled saves then wrote the new small positions over it.
     private var resumeTargetForReload: Double {
         max(max(position, pendingResume ?? 0), sessionResumeFloor)
+    }
+
+    /// The Video tab's Dolby Vision row can switch it here: the direct engine
+    /// is playing a DV file whose base layer is HDR10 (Profile 7 or 8.1). Not
+    /// when the app itself chose the base layer for another reason (the A8's
+    /// P7-for-audio path), where "On" could not be honoured.
+    var dolbyVisionSwitchable: Bool {
+        guard let engine = dvDirectEngine else { return false }
+        let p = engine.detectedDVProfile
+        guard (p == 7 || p == 8), dvDirectIsPQ else { return false }
+        return !engine.forceHDR10 || dolbyVisionOffForFile
+    }
+
+    /// The viewer turned Dolby Vision off for the file now playing.
+    var dolbyVisionOffForFile: Bool { ClassicDVFileChoice.isOff(currentEntry.stream) }
+
+    /// Turn Dolby Vision off (or back on) for THIS file and reload it in place:
+    /// the direct engine restarts at the same position with the DV layer
+    /// dropped (or kept), and the TV switches to HDR10 (or back to DV).
+    func setDolbyVisionOffForFile(_ off: Bool) {
+        guard off != dolbyVisionOffForFile else { return }
+        ClassicDVFileChoice.set(currentEntry.stream, off: off)
+        ClassicPlayerProbe.event("dv", "viewer turned Dolby Vision \(off ? "OFF" : "ON") for this file — reloading")
+        // The reload must take the direct engine again, which a URL that has
+        // already been through the DV-first preflight is otherwise kept from.
+        if let url = currentURL { dvFirstTried.remove(retryKey(for: url)) }
+        if let s = currentEntry.stream.url { dvFirstTried.remove(s) }
+        overlay = .none
+        let resumeAt = resumeTargetForReload
+        countdownTask?.cancel()
+        upNextCountdown = nil
+        pendingResume = resumeAt > 10 ? resumeAt : nil
+        showToast(off ? "Dolby Vision off for this file" : "Dolby Vision on")
+        load(entry: currentEntry)
     }
 
     /// Reload the current stream through a different engine, keeping position.

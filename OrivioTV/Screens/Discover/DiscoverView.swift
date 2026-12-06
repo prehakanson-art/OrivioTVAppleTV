@@ -18,6 +18,8 @@ struct DiscoverView: View {
     @State private var exhausted = false
     @State private var picker: Picker?
     @State private var didInit = false
+    @FocusState private var focusedID: String?
+    @State private var lastFocusedID: String?
 
     enum Picker: Identifiable { case type, catalog, genre; var id: Self { self } }
 
@@ -56,17 +58,22 @@ struct DiscoverView: View {
                 .padding(.horizontal, Metrics.margin)
                 .padding(.top, 120)
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 240, maximum: 240), spacing: 40, alignment: .top)], alignment: .leading, spacing: 60) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
-                        let actions = PlayActions(router: router)
-                        Button { actions.openDetail(item, siblings: items) } label: { PosterCard(meta: item) }
-                            .buttonStyle(FlatCardStyle())
-                            .onPlayPauseCommand { actions.playManually(item) }
-                            .posterHoldMenu(item) { actions.openDetail(item, siblings: items) }
-                            .onAppear { if i >= items.count - 12 { Task { await loadMore() } } }
+                ScrollViewReader { proxy in
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 240, maximum: 240), spacing: 40, alignment: .top)], alignment: .leading, spacing: 60) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
+                            let actions = PlayActions(router: router)
+                            Button { actions.openDetail(item, siblings: items) } label: { PosterCard(meta: item) }
+                                .buttonStyle(FlatCardStyle())
+                                .focused($focusedID, equals: item.id)
+                                .onPlayPauseCommand { actions.playManually(item) }
+                                .posterHoldMenu(item) { actions.openDetail(item, siblings: items) }
+                                .onAppear { if i >= items.count - 12 { Task { await loadMore() } } }
+                        }
                     }
+                    .padding(.horizontal, Metrics.margin)
+                    // Back from a title lands on it, not the top (see PosterGrid).
+                    .returnsFocusToLastCard(ids: items.map(\.id), focused: $focusedID, last: $lastFocusedID, proxy: proxy)
                 }
-                .padding(.horizontal, Metrics.margin)
                 if loading { OrivioLoadingView(label: "Loading…").frame(height: 200) }
                 if !loading && items.isEmpty && didInit {
                     OrivioEmptyState(icon: "square.grid.3x3", title: "Nothing here", message: "This catalog returned no titles.")

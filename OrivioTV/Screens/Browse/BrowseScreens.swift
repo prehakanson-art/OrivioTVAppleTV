@@ -13,21 +13,81 @@ struct PosterGrid: View {
     var onNearEnd: (() -> Void)? = nil
     @EnvironmentObject private var router: Router
     @EnvironmentObject private var watched: WatchedStore
+    @FocusState private var focusedID: String?
+    @State private var lastFocusedID: String?
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 240, maximum: 240), spacing: 40, alignment: .top)], alignment: .leading, spacing: 60) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
-                let actions = PlayActions(router: router)
-                Button { actions.openDetail(item, siblings: items) } label: {
-                    PosterCard(meta: item, watched: item.isMovie && watched.isWatched(item.id))
+        ScrollViewReader { proxy in
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 240, maximum: 240), spacing: 40, alignment: .top)], alignment: .leading, spacing: 60) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
+                    let actions = PlayActions(router: router)
+                    Button { actions.openDetail(item, siblings: items) } label: {
+                        PosterCard(meta: item, watched: item.isMovie && watched.isWatched(item.id))
+                    }
+                    .buttonStyle(FlatCardStyle())
+                    .focused($focusedID, equals: item.id)
+                    .onPlayPauseCommand { actions.playManually(item) }
+                    .posterHoldMenu(item) { actions.openDetail(item, siblings: items) }
+                    .onAppear { if i >= items.count - 12 { onNearEnd?() } }
                 }
-                .buttonStyle(FlatCardStyle())
-                .onPlayPauseCommand { actions.playManually(item) }
-                .posterHoldMenu(item) { actions.openDetail(item, siblings: items) }
-                .onAppear { if i >= items.count - 12 { onNearEnd?() } }
+            }
+            .padding(.horizontal, Metrics.margin)
+            .returnsFocusToLastCard(ids: items.map(\.id), focused: $focusedID, last: $lastFocusedID, proxy: proxy)
+        }
+    }
+}
+
+/// Back from a title opened out of a browse grid ("See All", Discover,
+/// Company, Collection…) lands on THAT title — not on the filter capsules at
+/// the top of the page.
+///
+/// The grid page stays mounted under the title (TabRoot keeps browse grids),
+/// so its items, loaded pages and scroll offset are all still there; what it
+/// loses is focus: the title page that held it goes away, and the engine seeds
+/// the page's first focusable — the header capsule — and scrolls up to it.
+/// So remember the last focused card and, when the page is on top again, hand
+/// focus back to it: one writer, deferred a main-actor turn so it lands after
+/// the engine's own pick. (`onAppear` covers a page that was rebuilt.)
+private struct ReturnsFocusToLastCard: ViewModifier {
+    let ids: [String]
+    let focused: FocusState<String?>.Binding
+    @Binding var last: String?
+    let proxy: ScrollViewProxy
+    @Environment(\.isTopPage) private var isTopPage
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: focused.wrappedValue) { _, id in
+                if let id { last = id }
+            }
+            .onChange(of: isTopPage) { _, top in
+                if top { restore() }
+            }
+            .onAppear { restore() }
+    }
+
+    private func restore() {
+        guard isTopPage, let id = last, ids.contains(id), focused.wrappedValue != id else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            proxy.scrollTo(id, anchor: .center)
+            focused.wrappedValue = id
+            // The pop animation can still be settling; one retry — only if
+            // focus is still OUTSIDE the grid, so a viewer who has already
+            // moved on to another card is never yanked back.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if isTopPage, focused.wrappedValue == nil {
+                proxy.scrollTo(id, anchor: .center)
+                focused.wrappedValue = id
             }
         }
-        .padding(.horizontal, Metrics.margin)
+    }
+}
+
+extension View {
+    func returnsFocusToLastCard(ids: [String], focused: FocusState<String?>.Binding,
+                                last: Binding<String?>, proxy: ScrollViewProxy) -> some View {
+        modifier(ReturnsFocusToLastCard(ids: ids, focused: focused, last: last, proxy: proxy))
     }
 }
 

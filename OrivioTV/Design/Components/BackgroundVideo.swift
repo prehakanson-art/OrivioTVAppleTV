@@ -287,14 +287,42 @@ struct TrailerFullScreen: UIViewControllerRepresentable {
     final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
         let onDone: () -> Void
         private var obs: NSObjectProtocol?
+        private var failObs: NSObjectProtocol?
+        private var statusObs: NSKeyValueObservation?
+        private var reportedFailure = false
         init(onDone: @escaping () -> Void) { self.onDone = onDone }
-        deinit { if let obs { NotificationCenter.default.removeObserver(obs) } }
+        deinit {
+            if let obs { NotificationCenter.default.removeObserver(obs) }
+            if let failObs { NotificationCenter.default.removeObserver(failObs) }
+            statusObs?.invalidate()
+        }
 
         func observeEnd(_ item: AVPlayerItem) {
             if let obs { NotificationCenter.default.removeObserver(obs) }
+            if let failObs { NotificationCenter.default.removeObserver(failObs) }
             obs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
                 self?.onDone()
             }
+            // A stream that resolves but won't play (YouTube now refuses its
+            // video streams past the first bytes) left the system player on its
+            // crossed-out "can't play" circle until Menu. Close and say so.
+            failObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.failed() }
+            }
+            statusObs = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                guard item.status == .failed else { return }
+                DispatchQueue.main.async { self?.failed() }
+            }
+        }
+
+        @MainActor private func failed() {
+            guard !reportedFailure else { return }
+            reportedFailure = true
+            #if DEBUG
+            DebugLog.write("[trailer] full-screen item failed — closing")
+            #endif
+            ToastCenter.shared.show("Trailer unavailable", systemImage: "exclamationmark.triangle.fill")
+            onDone()
         }
 
         func playerViewControllerShouldDismiss(_ playerViewController: AVPlayerViewController) -> Bool { true }

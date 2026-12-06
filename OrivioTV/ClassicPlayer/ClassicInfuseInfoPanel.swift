@@ -523,7 +523,25 @@ struct InfuseInfoPanel: View {
                     }
                 ))
             }
-            if let dolby = viewModel.dolbyVisionStatus {
+            if viewModel.dolbyVisionSwitchable {
+                // Per FILE: some DV grades play darker than the same file's
+                // HDR10 base layer on a given TV. Picking reloads in place.
+                let off = viewModel.dolbyVisionOffForFile
+                optionRow("video.dv", label: "Dolby Vision", value: off ? "Off (this file)" : "On") {
+                    InfusePickerSpec(title: "Dolby Vision", content: .items([
+                        InfusePickerItem(id: "dv.on", title: "On",
+                                         subtitle: "Dolby Vision",
+                                         selected: !off) {
+                            viewModel.setDolbyVisionOffForFile(false)
+                        },
+                        InfusePickerItem(id: "dv.off", title: "Off for this file",
+                                         subtitle: "Plays as HDR10 — often brighter",
+                                         selected: off) {
+                            viewModel.setDolbyVisionOffForFile(true)
+                        },
+                    ]))
+                }
+            } else if let dolby = viewModel.dolbyVisionStatus {
                 InfuseOptionRow(label: "Dolby Vision", value: dolby, interactive: false)
             }
         }

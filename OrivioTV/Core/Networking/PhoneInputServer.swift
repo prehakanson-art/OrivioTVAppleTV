@@ -28,12 +28,25 @@ final class PhoneInputServer: ObservableObject {
 
     func start() {
         guard listener == nil else { return }
-        for port in [8098, 8099, 8100, 0] {
+        start(ports: [8098, 8099, 8100, 0])
+    }
+
+    /// Tries each port in turn. A port already in use does NOT make the
+    /// `NWListener` initializer throw — the listener is created fine and only
+    /// later reports `.failed(EADDRINUSE)` — so the old `try?` loop always
+    /// took the first port and never reached the fallbacks: with 8098 busy the
+    /// sheet just said "Couldn't start". The fallback now happens on `.failed`.
+    private func start(ports: [Int]) {
+        var ports = ports
+        while let port = ports.first {
+            ports.removeFirst()
             guard let l = try? NWListener(using: .tcp, on: port == 0 ? .any : NWEndpoint.Port(rawValue: UInt16(port))!) else { continue }
+            let remaining = ports
             l.newConnectionHandler = { [weak self] c in Task { @MainActor in self?.handle(c) } }
             l.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in
-                    guard let self else { return }
+                    // A listener this server already moved past (or stopped).
+                    guard let self, self.listener === l else { return }
                     switch state {
                     case .ready:
                         guard let ip = Self.lanAddress(), let p = l.port?.rawValue else {
@@ -43,7 +56,13 @@ final class PhoneInputServer: ObservableObject {
                         self.url = "http://\(ip):\(p)/"
                         self.status = "Waiting for your phone…"
                     case .failed(let e):
-                        self.status = "Couldn't start: \(e.localizedDescription)"
+                        l.cancel()
+                        self.listener = nil
+                        if remaining.isEmpty {
+                            self.status = "Couldn't start: \(e.localizedDescription)"
+                        } else {
+                            self.start(ports: remaining)
+                        }
                     default: break
                     }
                 }
@@ -78,8 +97,12 @@ final class PhoneInputServer: ObservableObject {
                     return
                 }
                 let head = String(data: buf[..<headerEnd.lowerBound], encoding: .utf8) ?? ""
+                // `dropFirst().first`, not `[1]`: a bare "Content-Length:" with
+                // no value splits into ONE element, and the subscript crashed
+                // the app on any such request from the LAN.
                 let length = head.split(separator: "\r\n").first { $0.lowercased().hasPrefix("content-length:") }
-                    .flatMap { Int($0.split(separator: ":")[1].trimmingCharacters(in: .whitespaces)) } ?? 0
+                    .flatMap { $0.split(separator: ":", maxSplits: 1).dropFirst().first }
+                    .flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 0
                 let body = buf[headerEnd.upperBound...]
                 if body.count < length, !done, error == nil { self.receive(c, buffer: buf); return }
                 self.respond(c, head: head, body: Data(body))
