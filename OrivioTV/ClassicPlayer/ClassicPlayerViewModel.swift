@@ -3938,13 +3938,23 @@ final class ClassicPlayerViewModel: ObservableObject {
                 "audio route change: renderer=\(wanted) airPlay=\(airPlay) — reloading")
             let resumeAt = resumeTargetForReload
             pendingResume = resumeAt > 10 ? resumeAt : nil
-            // A reload autoplays, so the pause card must not stay up over a
+            // A PAUSED FILM STAYS PAUSED. Taking the headphones out while
+            // paused is a route change like any other, and the reload it
+            // triggers used to autoplay — the film started again by itself,
+            // with nobody touching the remote. `load()` clears `pauseIntent`
+            // (a load is normally meant to play), so carry it across by
+            // generation: `.readyToPlay` reopens this load parked at the resume
+            // point instead.
+            let wasPaused = pauseIntent
+            // A reload that autoplays must not leave the pause card up over a
             // running picture (the next ⏯ would then pause instead of resume).
             // The sibling reload paths (switchSource / switchEngine) do the same.
-            if overlay == .pauseInfo { overlay = .none }
+            if !wasPaused, overlay == .pauseInfo { overlay = .none }
             showToast(airPlay ? "Audio moved to AirPlay — reconnecting"
                               : "Audio output changed — reconnecting")
             load(entry: currentEntry)
+            reopenPausedGeneration = wasPaused ? loadGeneration : nil
+            ClassicPlayerProbe.event("audio", "route reload paused=\(wasPaused.probe)")
             return
         }
         // EVERY OTHER CASE — native AVPlayer, VLC, the direct DV engine, and
@@ -5072,6 +5082,11 @@ final class ClassicPlayerViewModel: ObservableObject {
     /// Dolby Vision preflight; this generalises it to the rest of the per-load
     /// async work.
     private var loadGeneration = 0
+
+    /// The load (by generation) that must open PAUSED because the viewer was
+    /// paused when an audio-route change forced it. See
+    /// `recoverAudioAfterRouteChange`; consumed in `.readyToPlay`.
+    private var reopenPausedGeneration: Int?
 
     /// True when `generation` is still the stream currently loaded.
     private func isCurrentLoad(_ generation: Int) -> Bool {
@@ -6329,6 +6344,26 @@ final class ClassicPlayerViewModel: ObservableObject {
     /// pairs with its OWN first one (a same-source delivery never pairs, and a
     /// paired delivery is never paired again).
     private static let playPausePairingWindow: TimeInterval = 0.4
+
+    /// Run one ⏯ delivery, folding the second path's copy of the same press.
+    ///
+    /// THE PAIRING CLOCK STARTS WHEN THE FIRST DELIVERY FINISHES, NOT WHEN IT
+    /// ARRIVES. Both paths are dispatched on the main thread, so the second copy
+    /// queues behind whatever the first one's handler does. Resuming after a
+    /// long pause blocks main for ~230ms (the engine restarting its audio
+    /// output) — measured on the device: the window copy landed 232ms, 126ms and
+    /// 242ms after the command copy, against 4-17ms for a warm resume. Stamped
+    /// at arrival, that copy fell outside the 100ms window and counted as a
+    /// second press: it paused the film again the instant it resumed, and the
+    /// viewer's next press became the third in two seconds — the blind display
+    /// re-sync. "Unpausing after a while makes the display resync."
+    func deliverPlayPause(from source: PlayPauseSource, _ handle: () -> Void) {
+        guard playPausePressed(from: source) else { return }
+        handle()
+        if let last = lastPlayPauseDelivery, last.source == source, !last.paired {
+            lastPlayPauseDelivery?.at = Date()
+        }
+    }
 
     func togglePlayPause() {
         // The triple-press display re-sync is checked FIRST, before every other
@@ -12334,6 +12369,9 @@ extension ClassicPlayerViewModel: KSPlayerLayerDelegate {
                 // with a saved position opened at the right byte offset and then
                 // immediately flushed and re-sought to the same place — paying a
                 // range request plus KSPlayer's own seek gate for nothing.
+                // An audio-route reload issued while PAUSED reopens paused.
+                let stayPaused = reopenPausedGeneration == loadGeneration
+                reopenPausedGeneration = nil
                 if meaningfulResume, duration == 0 || resume < duration - 30 {
                     // (The playlist-offset translation that used to wrap this
                     // target went with the remux tier: a KSPlayer session's
@@ -12344,12 +12382,21 @@ extension ClassicPlayerViewModel: KSPlayerLayerDelegate {
                     // that window stomped Continue Watching back to the top of
                     // the film — the first-play path has always guarded this;
                     // the switch/failover path had not.
-                    layer.seek(time: resume, autoPlay: true) { [weak self] _ in
+                    layer.seek(time: resume, autoPlay: !stayPaused) { [weak self] _ in
                         self?.pendingResume = nil
                     }
                 } else {
-                    layer.play()
+                    if !stayPaused { layer.play() }
                     pendingResume = nil
+                }
+                // AFTER the seek, as the unattended-open path does: pausing on
+                // top lands KSMEPlayer in `.paused`, clears the layer's own
+                // `isAutoPlay` (which its `readyToPlay` checks the instant this
+                // delegate returns), and marks the stop as intended so the
+                // `.paused` branch does not rescue it as a dropped autoplay.
+                if stayPaused {
+                    enginePause("reopened for the new audio route while paused")
+                    markPaused()
                 }
                 if overlay == .none { showControls() }
             }

@@ -143,7 +143,7 @@ struct ClassicPlayerScreen: View {
             // focus is between owners (every time the transport comes up) was
             // otherwise delivered to nobody.
             RemotePlayPauseCatcher {
-                if viewModel.playPausePressed(from: .window) { handlePlayPause() }
+                viewModel.deliverPlayPause(from: .window) { handlePlayPause() }
             }
                 .allowsHitTesting(false)
                 .frame(width: 0, height: 0)
@@ -328,7 +328,7 @@ struct ClassicPlayerScreen: View {
         // The first frame appearing is a page-scale moment, not a control one.
         .animation(FusionMotion.pageEnter, value: viewModel.hasStartedPlayback)
         .onPlayPauseCommand {
-            if viewModel.playPausePressed(from: .command) { handlePlayPause() }
+            viewModel.deliverPlayPause(from: .command) { handlePlayPause() }
         }
         .onExitCommand {
             if !viewModel.handleExit() {
